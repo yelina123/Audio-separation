@@ -1,0 +1,21 @@
+[package]
+name = "audio-separation"
+version = "1.0.0"
+edition = "2021"
+authors = ["Audio-separation contributors"]
+description = "Windows 音轨拆分、重排与声道 L/R 编排工具（基于 FFmpeg）"
+license = "MIT"
+
+[dependencies]
+eframe = "0.32.3"
+egui = "0.32.3"
+rfd = { version = "0.15.4", features = ["common-controls-v6"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+open = "5.3.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
