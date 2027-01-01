@@ -1,4 +1,4 @@
-//! 图形界面：文件选择、音轨拆分、重排与声道 L/R 编排。
+//! 图形界面：把每个声道当作一条独立音轨，支持单独导出、重排与合并封装。
 
 use eframe::egui;
 use std::collections::VecDeque;
@@ -10,9 +10,7 @@ use crate::ffmpeg::{
     self, default_output_filename, default_split_filename, sanitize_filename, Job, JobEvent,
     Toolchain,
 };
-use crate::model::{
-    AudioCodecMode, MediaInfo, OutputKind, RemapConfig, RemapMode, SplitFormat, TargetLayout,
-};
+use crate::model::{layout_for_channel_count, AudioCodecMode, ChannelTrack, MediaInfo, OutputKind, SplitFormat};
 
 const MEDIA_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "mov", "avi", "webm", "flv", "wmv", "m4v", "ts", "mts", "m2ts", "mpg", "mpeg",
@@ -23,8 +21,7 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Split,
-    Reorder,
-    Channels,
+    Merge,
 }
 
 pub struct AudioSeparationApp {
@@ -33,17 +30,14 @@ pub struct AudioSeparationApp {
     load_error: Option<String>,
     tab: Tab,
 
-    // 拆分与单独导出
+    // 拆分与单独导出（每条声道音轨勾选）
     split_format: SplitFormat,
-    selected_split_tracks: Vec<usize>,
+    selected_channels: Vec<String>,
 
-    // 音轨重排
-    track_order: Vec<usize>,
+    // 重排并合并声道音轨
+    channel_order: Vec<ChannelTrack>,
     include_video: bool,
     video_stream: Option<usize>,
-
-    // 声道编排
-    remap: RemapConfig,
 
     // 通用导出设置
     output_dir: PathBuf,
@@ -71,11 +65,10 @@ impl AudioSeparationApp {
             load_error: None,
             tab: Tab::Split,
             split_format: SplitFormat::Wav16,
-            selected_split_tracks: Vec::new(),
-            track_order: Vec::new(),
+            selected_channels: Vec::new(),
+            channel_order: Vec::new(),
             include_video: true,
             video_stream: None,
-            remap: RemapConfig::new(TargetLayout::Stereo, &[]),
             output_dir: default_output_dir(),
             output_kind: OutputKind::VideoMp4,
             codec_mode: AudioCodecMode::Aac,
@@ -87,7 +80,7 @@ impl AudioSeparationApp {
             tx,
             rx,
         };
-        app.push_log("音轨分离与声道编排工具已启动。请选择媒体文件或将文件拖入窗口。");
+        app.push_log("音轨分离与声道编排工具已启动。每个声道会被当作一条独立音轨。");
         if let Some(msg) = missing_guide {
             app.push_log("未检测到 FFmpeg，请先安装并加入 PATH。");
             app.push_log(&msg);
@@ -146,16 +139,15 @@ impl AudioSeparationApp {
         };
         match ffmpeg::probe_media(&tc.ffprobe, &path) {
             Ok(info) => {
-                if info.audio_tracks.is_empty() {
-                    self.load_error = Some("未在该文件中检测到音频轨，请检查文件是否包含音轨。".into());
+                if info.channel_tracks.is_empty() {
+                    self.load_error = Some("未在该文件中检测到声道，请检查文件是否包含音轨。".into());
                     return;
                 }
                 self.load_error = None;
-                self.selected_split_tracks = info.audio_tracks.iter().map(|t| t.index).collect();
-                self.track_order = info.audio_tracks.iter().map(|t| t.index).collect();
+                self.selected_channels = info.channel_tracks.iter().map(|c| c.id.clone()).collect();
+                self.channel_order = info.channel_tracks.clone();
                 self.video_stream = info.video_streams.first().map(|v| v.index);
                 self.include_video = self.video_stream.is_some();
-                self.remap = RemapConfig::new(TargetLayout::Stereo, &info.audio_tracks);
                 self.output_dir = path.parent().unwrap_or(&self.output_dir).to_path_buf();
                 self.custom_output_name.clear();
                 if self.video_stream.is_some() {
@@ -165,16 +157,25 @@ impl AudioSeparationApp {
                     self.output_kind = OutputKind::Audio(SplitFormat::Wav16);
                     self.codec_mode = AudioCodecMode::PcmS16Le;
                 }
-                self.status = Some((true, format!("已加载：{}（{} 条音轨）", path.display(), info.audio_tracks.len())));
+                self.status = Some((
+                    true,
+                    format!(
+                        "已加载：{}（{} 条原始音频流，展开为 {} 条声道音轨）",
+                        path.display(),
+                        info.audio_streams.len(),
+                        info.channel_tracks.len()
+                    ),
+                ));
                 self.push_log(&format!(
-                    "已加载文件：{} | 时长 {:.2}s | 视频流 {} 条 | 音轨 {} 条",
+                    "已加载文件：{} | 时长 {:.2}s | 视频流 {} 条 | 音频流 {} 条 | 声道音轨 {} 条",
                     path.display(),
                     info.duration_secs,
                     info.video_streams.len(),
-                    info.audio_tracks.len()
+                    info.audio_streams.len(),
+                    info.channel_tracks.len()
                 ));
-                for t in &info.audio_tracks {
-                    self.push_log(&format!("  音轨 #{}: {} | {}", t.index + 1, t.title_line(), t.detail_line()));
+                for (i, c) in info.channel_tracks.iter().enumerate() {
+                    self.push_log(&format!("  声道音轨 #{}: {} | {}", i + 1, c.title_line(), c.detail_line()));
                 }
                 self.media = Some(info);
             }
@@ -336,7 +337,9 @@ impl AudioSeparationApp {
                 dim_label(ui, format!("| 时长：{:.2} 秒", info.duration_secs));
                 dim_label(ui, format!("| 大小：{:.2} MB", info.size_bytes as f64 / 1024.0 / 1024.0));
                 dim_label(ui, format!("| 格式：{}", info.format_name));
-                dim_label(ui, format!("| 视频流：{} 条 | 音轨：{} 条", info.video_streams.len(), info.audio_tracks.len()));
+                dim_label(ui, format!("| 视频流：{} 条", info.video_streams.len()));
+                dim_label(ui, format!("| 原始音频流：{} 条", info.audio_streams.len()));
+                strong_label(ui, format!("| 声道音轨：{} 条", info.channel_tracks.len()));
                 if let Some(v) = info.video_streams.first() {
                     dim_label(ui, format!("| {}", v.label()));
                 }
@@ -346,9 +349,8 @@ impl AudioSeparationApp {
 
     fn draw_tabs(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tab, Tab::Split, "① 拆分与单独导出");
-            ui.selectable_value(&mut self.tab, Tab::Reorder, "② 音轨重排与封装");
-            ui.selectable_value(&mut self.tab, Tab::Channels, "③ 声道 L/R 编排");
+            ui.selectable_value(&mut self.tab, Tab::Split, "① 拆分声道音轨 / 单独导出");
+            ui.selectable_value(&mut self.tab, Tab::Merge, "② 重排声道音轨 / 合并封装");
         });
         ui.separator();
         let Some(media) = self.media.clone() else {
@@ -357,15 +359,14 @@ impl AudioSeparationApp {
         };
         match self.tab {
             Tab::Split => self.draw_split_tab(ui, &media),
-            Tab::Reorder => self.draw_reorder_tab(ui, &media),
-            Tab::Channels => self.draw_channels_tab(ui, &media),
+            Tab::Merge => self.draw_merge_tab(ui, &media),
         }
     }
 
     fn draw_split_tab(&mut self, ui: &mut egui::Ui, media: &MediaInfo) {
         ui.horizontal(|ui| {
             let fmt_label = self.split_format.label();
-            egui::ComboBox::from_label("单独导出格式")
+            egui::ComboBox::from_label("导出格式")
                 .selected_text(fmt_label)
                 .show_ui(ui, |ui| {
                     for &fmt in SplitFormat::ALL {
@@ -374,39 +375,44 @@ impl AudioSeparationApp {
                 });
             ui.separator();
             if ui.add_enabled(!self.running, egui::Button::new("全部单独导出")).clicked() {
-                let tracks = self.selected_split_tracks.clone();
-                if tracks.is_empty() {
-                    self.status = Some((false, "请至少勾选一条音轨。".into()));
+                let channels: Vec<ChannelTrack> = media
+                    .channel_tracks
+                    .iter()
+                    .filter(|c| self.selected_channels.contains(&c.id))
+                    .cloned()
+                    .collect();
+                if channels.is_empty() {
+                    self.status = Some((false, "请至少勾选一条声道音轨。".into()));
                 } else {
-                    let job = Job::SplitAll {
-                        tracks,
+                    self.start_job(Job::SplitAll {
+                        channels,
                         out_dir: self.output_dir.clone(),
                         format: self.split_format,
-                    };
-                    self.start_job(job);
+                    });
                 }
             }
         });
-        dim_label(ui, "勾选需要导出的音轨；每条音轨会生成独立音频文件，文件名包含其原始流编号。");
+        dim_label(ui, "每个声道即一条独立音轨：立体声会拆出 2 个单声道文件（FL、FR），5.1 拆出 6 个。");
 
         egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-            for track in &media.audio_tracks {
-                let mut selected = self.selected_split_tracks.contains(&track.index);
+            for (pos, channel) in media.channel_tracks.iter().enumerate() {
+                let mut selected = self.selected_channels.contains(&channel.id);
                 let mut custom_path: Option<PathBuf> = None;
                 ui.horizontal(|ui| {
                     if ui.checkbox(&mut selected, "").changed() {
                         if selected {
-                            self.selected_split_tracks.push(track.index);
+                            self.selected_channels.push(channel.id.clone());
                         } else {
-                            self.selected_split_tracks.retain(|&i| i != track.index);
+                            self.selected_channels.retain(|id| id != &channel.id);
                         }
                     }
-                    strong_label(ui, track.title_line());
-                    dim_label(ui, track.detail_line());
+                    strong_label(ui, format!("音轨 #{}", pos + 1));
+                    strong_label(ui, channel.title_line());
+                    dim_label(ui, channel.detail_line());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add_enabled(!self.running, egui::Button::new("另存为...")).clicked() {
-                            let filename = default_split_filename(&media.path, track, self.split_format);
-                            let ext = self.split_format.extension_for_track(track);
+                            let filename = default_split_filename(&media.path, channel, self.split_format);
+                            let ext = self.split_format.extension();
                             custom_path = rfd::FileDialog::new()
                                 .set_directory(&self.output_dir)
                                 .set_file_name(&filename)
@@ -414,9 +420,9 @@ impl AudioSeparationApp {
                                 .save_file();
                         }
                         if ui.add_enabled(!self.running, egui::Button::new("单独导出")).clicked() {
-                            let output = self.output_dir.join(default_split_filename(&media.path, track, self.split_format));
+                            let output = self.output_dir.join(default_split_filename(&media.path, channel, self.split_format));
                             self.start_job(Job::SplitSingle {
-                                track_index: track.index,
+                                channel: channel.clone(),
                                 output,
                                 format: self.split_format,
                             });
@@ -425,7 +431,7 @@ impl AudioSeparationApp {
                 });
                 if let Some(path) = custom_path {
                     self.start_job(Job::SplitSingle {
-                        track_index: track.index,
+                        channel: channel.clone(),
                         output: path,
                         format: self.split_format,
                     });
@@ -434,53 +440,91 @@ impl AudioSeparationApp {
         });
     }
 
-    fn draw_reorder_tab(&mut self, ui: &mut egui::Ui, media: &MediaInfo) {
-        dim_label(ui, "使用上下箭头调整音轨在输出文件中的先后顺序；点击「移除」可排除某条音轨。");
+    fn draw_merge_tab(&mut self, ui: &mut egui::Ui, media: &MediaInfo) {
+        dim_label(ui, "列表顺序即输出声道顺序：第 1 条 = 左声道 L，第 2 条 = 右声道 R；用 ↑/↓ 调整即可交换左右。");
+        let layout_info = layout_for_channel_count(self.channel_order.len());
+        match layout_info {
+            Some((_, desc)) => {
+                ui.label(egui::RichText::new(format!("合并后布局：{}", desc)).strong());
+            }
+            None => {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    "当前声道音轨数量需为 1～8 条（对应 mono 到 7.1），请移除多余声道。",
+                );
+            }
+        }
+
         if media.video_streams.is_empty() {
             dim_label(ui, "当前文件不含视频流，导出视频选项不可用。");
         } else if self.output_kind.is_video() {
             ui.checkbox(&mut self.include_video, "保留原始视频画面（视频流原样复制）");
         }
-        ui.horizontal(|ui| {
-            if ui.button("恢复原始顺序").clicked() {
-                self.track_order = media.audio_tracks.iter().map(|t| t.index).collect();
+
+        ui.horizontal_wrapped(|ui| {
+            dim_label(ui, "快捷操作：".to_string());
+            if ui.small_button("反转顺序（交换左右）").clicked() {
+                self.channel_order.reverse();
+                self.status = Some((true, "已反转声道音轨顺序。".into()));
             }
-            if ui.add_enabled(!self.running, egui::Button::new("按此顺序重新封装")).clicked() {
-                if self.track_order.is_empty() {
-                    self.status = Some((false, "至少需要保留一条音轨。".into()));
+            if ui.small_button("恢复原始顺序").clicked() {
+                self.channel_order = media.channel_tracks.clone();
+            }
+            if ui.small_button("仅保留第 1 条（单声道）").clicked() {
+                if let Some(first) = self.channel_order.first().cloned() {
+                    self.channel_order = vec![first];
+                }
+            }
+            if ui.small_button("恢复全部声道").clicked() {
+                self.channel_order = media.channel_tracks.clone();
+            }
+            ui.separator();
+            if ui.add_enabled(!self.running, egui::Button::new("按此顺序合并并导出")).clicked() {
+                if self.channel_order.is_empty() {
+                    self.status = Some((false, "至少需要保留一条声道音轨。".into()));
                 } else {
-                    let output = self.output_path("reordered");
-                    let job = Job::Reorder {
-                        order: self.track_order.clone(),
+                    let output = self.output_path("channels-reordered");
+                    self.start_job(Job::Merge {
+                        order: self.channel_order.clone(),
                         video_stream: self.video_stream_for_output(),
                         output,
                         kind: self.output_kind,
                         codec: self.effective_codec(),
-                    };
-                    self.start_job(job);
+                    });
                 }
             }
         });
 
-        egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-            for pos in 0..self.track_order.len() {
-                let track_index = self.track_order[pos];
-                let Some(track) = media.audio_tracks.iter().find(|t| t.index == track_index) else {
-                    continue;
-                };
+        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+            let position_names: &[&str] = match self.channel_order.len() {
+                1 => &["C (单声道)"],
+                2 => &["L (左声道)", "R (右声道)"],
+                6 => &["FL (前左)", "FR (前右)", "FC (中置)", "LFE (重低音)", "BL (后左)", "BR (后右)"],
+                _ => &[],
+            };
+            for pos in 0..self.channel_order.len() {
+                let channel = self.channel_order[pos].clone();
                 let mut keep = true;
                 let mut move_up = false;
                 let mut move_down = false;
                 ui.horizontal(|ui| {
-                    strong_label(ui, format!("输出第 {} 轨", pos + 1));
+                    let position_label = position_names
+                        .get(pos)
+                        .copied()
+                        .unwrap_or("");
+                    if position_label.is_empty() {
+                        strong_label(ui, format!("输出声道 #{}", pos + 1));
+                    } else {
+                        strong_label(ui, format!("输出声道 #{} = {}", pos + 1, position_label));
+                    }
                     if ui.add_enabled(!self.running && pos > 0, egui::Button::new("↑")).clicked() {
                         move_up = true;
                     }
-                    if ui.add_enabled(!self.running && pos + 1 < self.track_order.len(), egui::Button::new("↓")).clicked() {
+                    if ui.add_enabled(!self.running && pos + 1 < self.channel_order.len(), egui::Button::new("↓")).clicked() {
                         move_down = true;
                     }
-                    strong_label(ui, track.title_line());
-                    dim_label(ui, track.detail_line());
+                    strong_label(ui, channel.title_line());
+                    dim_label(ui, channel.channel_display.clone());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add_enabled(!self.running, egui::Button::new("移除")).clicked() {
                             keep = false;
@@ -488,169 +532,22 @@ impl AudioSeparationApp {
                     });
                 });
                 if !keep {
-                    self.track_order.remove(pos);
+                    self.channel_order.remove(pos);
                     break;
                 }
                 if move_up {
-                    self.track_order.swap(pos, pos - 1);
+                    self.channel_order.swap(pos, pos - 1);
                     break;
                 }
                 if move_down {
-                    self.track_order.swap(pos, pos + 1);
+                    self.channel_order.swap(pos, pos + 1);
                     break;
                 }
             }
-            if self.track_order.is_empty() {
-                dim_label(ui, "已移除所有音轨，请点击「恢复原始顺序」。");
+            if self.channel_order.is_empty() {
+                dim_label(ui, "已移除所有声道音轨，请点击「恢复全部声道」。");
             }
         });
-    }
-
-    fn draw_channels_tab(&mut self, ui: &mut egui::Ui, media: &MediaInfo) {
-        ui.horizontal(|ui| {
-            ui.label("模式：");
-            ui.radio_value(&mut self.remap.mode, RemapMode::ChannelMap, "指定各输出声道来源");
-            ui.radio_value(&mut self.remap.mode, RemapMode::MixAll, "全部音轨混音");
-            ui.separator();
-            let layout_label = self.remap.layout.label();
-            egui::ComboBox::from_label("目标布局")
-                .selected_text(layout_label)
-                .show_ui(ui, |ui| {
-                    for &layout in TargetLayout::ALL {
-                        ui.selectable_value(&mut self.remap.layout, layout, layout.label());
-                    }
-                });
-        });
-        if self.remap.slots.len() != self.remap.layout.channel_count() {
-            let layout = self.remap.layout;
-            self.remap.set_layout(layout, &media.audio_tracks);
-        }
-
-        if self.remap.mode == RemapMode::ChannelMap {
-            ui.horizontal_wrapped(|ui| {
-                dim_label(ui, "快捷预设：");
-                if ui.small_button("交换左右声道").clicked() {
-                    self.apply_preset_swap(media);
-                }
-                if ui.small_button("两条音轨 → 左/右声道").clicked() {
-                    self.apply_preset_two_tracks(media);
-                }
-                if ui.small_button("双单声道合成立体声").clicked() {
-                    self.apply_preset_two_tracks(media);
-                }
-            });
-            dim_label(ui, "为每个输出通道选择来源音轨及该音轨内的通道，例如让音轨 #2 做左声道、音轨 #3 做右声道。");
-
-            egui::ScrollArea::vertical().max_height(250.0).show(ui, |ui| {
-                for slot_idx in 0..self.remap.slots.len() {
-                    let slot = self.remap.slots[slot_idx].clone();
-                    let selected_track_text = media
-                        .audio_tracks
-                        .iter()
-                        .find(|t| t.index == slot.track_index)
-                        .map(|t| t.title_line())
-                        .unwrap_or_else(|| "未选择".into());
-                    let channel_labels = media
-                        .audio_tracks
-                        .iter()
-                        .find(|t| t.index == slot.track_index)
-                        .map(|t| t.channel_labels())
-                        .unwrap_or_default();
-                    let selected_channel = channel_labels
-                        .get(slot.channel_index as usize)
-                        .cloned()
-                        .unwrap_or_else(|| format!("通道 {}", slot.channel_index + 1));
-                    let mut new_track: Option<usize> = None;
-                    let mut new_channel: Option<u32> = None;
-
-                    ui.horizontal(|ui| {
-                        strong_label(ui, slot.name);
-                        egui::ComboBox::from_id_salt(format!("track_{slot_idx}"))
-                            .selected_text(selected_track_text)
-                            .show_ui(ui, |ui| {
-                                for t in &media.audio_tracks {
-                                    let label = format!("{} · {}", t.title_line(), t.detail_line());
-                                    if ui.selectable_label(slot.track_index == t.index, label).clicked() {
-                                        new_track = Some(t.index);
-                                    }
-                                }
-                            });
-                        egui::ComboBox::from_id_salt(format!("channel_{slot_idx}"))
-                            .selected_text(selected_channel)
-                            .show_ui(ui, |ui| {
-                                for (c, label) in channel_labels.iter().enumerate() {
-                                    if ui.selectable_label(slot.channel_index == c as u32, label.clone()).clicked() {
-                                        new_channel = Some(c as u32);
-                                    }
-                                }
-                            });
-                    });
-                    if let Some(t) = new_track {
-                        self.remap.slots[slot_idx].track_index = t;
-                        self.remap.slots[slot_idx].channel_index = 0;
-                    }
-                    if let Some(c) = new_channel {
-                        self.remap.slots[slot_idx].channel_index = c;
-                    }
-                }
-            });
-        } else {
-            dim_label(ui, "勾选参与混音的音轨（以不归一化方式叠加，并做限幅防止削波）。");
-            egui::ScrollArea::vertical().max_height(250.0).show(ui, |ui| {
-                for track in &media.audio_tracks {
-                    let mut selected = self.remap.mix_tracks.contains(&track.index);
-                    if ui.checkbox(&mut selected, "").changed() {
-                        if selected {
-                            self.remap.mix_tracks.push(track.index);
-                        } else {
-                            self.remap.mix_tracks.retain(|&i| i != track.index);
-                        }
-                    }
-                    strong_label(ui, track.title_line());
-                    dim_label(ui, track.detail_line());
-                }
-            });
-        }
-
-        if ui.add_enabled(!self.running, egui::Button::new("按声道编排导出")).clicked() {
-            let output = self.output_path("channel-mapped");
-            let job = Job::Remap {
-                config: self.remap.clone(),
-                video_stream: self.video_stream_for_output(),
-                output,
-                kind: self.output_kind,
-                codec: self.effective_codec(),
-            };
-            self.start_job(job);
-        }
-    }
-
-    fn apply_preset_swap(&mut self, media: &MediaInfo) {
-        self.remap.mode = RemapMode::ChannelMap;
-        self.remap.set_layout(TargetLayout::Stereo, &media.audio_tracks);
-        if let Some(stereo) = media.audio_tracks.iter().find(|t| t.channels >= 2) {
-            self.remap.slots[0].track_index = stereo.index;
-            self.remap.slots[0].channel_index = 1;
-            self.remap.slots[1].track_index = stereo.index;
-            self.remap.slots[1].channel_index = 0;
-            self.status = Some((true, format!("已设置：音轨 #{} 右声道 → 左，左声道 → 右", stereo.index + 1)));
-        } else {
-            self.status = Some((false, "需要至少一条双声道音轨才能交换左右声道。".into()));
-        }
-    }
-
-    fn apply_preset_two_tracks(&mut self, media: &MediaInfo) {
-        self.remap.mode = RemapMode::ChannelMap;
-        self.remap.set_layout(TargetLayout::Stereo, &media.audio_tracks);
-        if media.audio_tracks.len() >= 2 {
-            self.remap.slots[0].track_index = media.audio_tracks[0].index;
-            self.remap.slots[0].channel_index = 0;
-            self.remap.slots[1].track_index = media.audio_tracks[1].index;
-            self.remap.slots[1].channel_index = 0;
-            self.status = Some((true, "已设置：音轨 #1 → 左声道，音轨 #2 → 右声道".into()));
-        } else {
-            self.status = Some((false, "需要至少两条音轨才能分配到左/右声道。".into()));
-        }
     }
 
     fn draw_export_settings(&mut self, ui: &mut egui::Ui) {
@@ -702,7 +599,7 @@ impl AudioSeparationApp {
                         .hint_text("留空则自动生成")
                         .desired_width(320.0),
                 );
-                dim_label(ui, "（仅重排 / 声道编排生效）");
+                dim_label(ui, "（仅合并封装生效）");
             });
         });
     }
@@ -754,7 +651,7 @@ impl eframe::App for AudioSeparationApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("音轨分离与声道编排工具");
-            dim_label(ui, "拆分多轨视频/音频、单独导出音轨、调整音轨顺序与左/右声道分配，并重新封装。");
+            dim_label(ui, "把每个声道当作一条独立音轨：拆分、单独导出、重排顺序，再合并封装回视频或音频。");
             self.draw_ffmpeg_banner(ui);
             ui.separator();
             self.draw_file_card(ui);

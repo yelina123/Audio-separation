@@ -1,4 +1,5 @@
 //! 数据模型与导出选项定义。
+//! 核心概念：把**每一个声道**当作一条独立音轨（立体声 = 2 条音轨，5.1 = 6 条音轨）。
 
 use std::path::PathBuf;
 
@@ -10,7 +11,10 @@ pub struct MediaInfo {
     pub duration_secs: f64,
     pub size_bytes: u64,
     pub video_streams: Vec<VideoStream>,
-    pub audio_tracks: Vec<AudioTrack>,
+    /// 容器中的原始音频流（仅用于展示来源）。
+    pub audio_streams: Vec<AudioTrack>,
+    /// 展开后的声道音轨：每条音频流的每个声道对应一条。
+    pub channel_tracks: Vec<ChannelTrack>,
 }
 
 /// 视频流信息。
@@ -32,7 +36,7 @@ impl VideoStream {
     }
 }
 
-/// 单条音轨信息。
+/// 容器中的一条原始音频流（可能包含多个声道）。
 #[derive(Debug, Clone)]
 pub struct AudioTrack {
     /// 容器内的绝对流索引，用于 `-map 0:<index>`。
@@ -48,9 +52,8 @@ pub struct AudioTrack {
 }
 
 impl AudioTrack {
-    /// 界面中显示的音轨简要描述。
     pub fn title_line(&self) -> String {
-        let mut parts = vec![format!("音轨 #{}", self.index + 1)];
+        let mut parts = vec![format!("音频流 #{}", self.index + 1)];
         if let Some(t) = &self.title {
             if !t.trim().is_empty() {
                 parts.push(t.clone());
@@ -93,14 +96,14 @@ impl AudioTrack {
         }
     }
 
-    /// 列出该音轨各通道的显示名称，如 `1: FL`、`2: FR`。
-    pub fn channel_labels(&self) -> Vec<String> {
+    /// 各声道的短标签，顺序与 FFmpeg 内部声道索引一致：`FL`、`FR`、`FC`、`LFE` ...
+    pub fn channel_tags(&self) -> Vec<String> {
         let known: &[&str] = match self.layout_key().as_str() {
             "mono" => &["C"],
             "stereo" => &["FL", "FR"],
             "2.1" => &["FL", "FR", "LFE"],
             "3.0" => &["FL", "FR", "FC"],
-            "4.0" => &["FL", "FR", "BL", "BR"],
+            "4.0" | "quad" => &["FL", "FR", "BL", "BR"],
             "5.0" => &["FL", "FR", "FC", "BL", "BR"],
             "5.1" => &["FL", "FR", "FC", "LFE", "BL", "BR"],
             "6.1" => &["FL", "FR", "FC", "LFE", "BL", "BR", "BC"],
@@ -109,12 +112,10 @@ impl AudioTrack {
         };
         (0..self.channels.max(1))
             .map(|c| {
-                let tag = known.get(c as usize).copied().unwrap_or("");
-                if tag.is_empty() {
-                    format!("通道 {} (c{})", c + 1, c)
-                } else {
-                    format!("通道 {} ({})", c + 1, tag)
-                }
+                known
+                    .get(c as usize)
+                    .map(|s| (*s).to_string())
+                    .unwrap_or_else(|| format!("c{c}"))
             })
             .collect()
     }
@@ -134,7 +135,82 @@ impl AudioTrack {
     }
 }
 
-/// 拆分导出时使用的音频格式。
+/// 「声道即音轨」：单个声道被当作一条可独立导出、可重排的音轨。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChannelTrack {
+    /// 稳定标识：`"<绝对流索引>:<声道索引>"`。
+    pub id: String,
+    pub stream_index: usize,
+    pub channel_index: u32,
+    pub channel_tag: String,
+    pub channel_display: String,
+    pub source_title: String,
+    pub source_detail: String,
+    pub sample_rate: String,
+    pub duration_secs: f64,
+}
+
+impl ChannelTrack {
+    pub fn from_audio_track(track: &AudioTrack, channel_index: u32, channel_tag: &str) -> Self {
+        Self {
+            id: format!("{}:{}", track.index, channel_index),
+            stream_index: track.index,
+            channel_index,
+            channel_tag: channel_tag.to_string(),
+            channel_display: channel_display_name(channel_tag),
+            source_title: track.title_line(),
+            source_detail: track.detail_line(),
+            sample_rate: track.sample_rate.clone(),
+            duration_secs: track.duration_secs,
+        }
+    }
+
+    /// 界面主标题，如「音频流 #1 · 左声道 (FL)」。
+    pub fn title_line(&self) -> String {
+        format!("{} · {}", self.source_title, self.channel_display)
+    }
+
+    /// 界面副标题，如「AAC · 2 ch (stereo) · 48000 Hz」。
+    pub fn detail_line(&self) -> String {
+        self.source_detail.clone()
+    }
+}
+
+/// 将声道标签转为易读的中文名称。
+pub fn channel_display_name(tag: &str) -> String {
+    match tag {
+        "FL" => "左声道 (FL)".into(),
+        "FR" => "右声道 (FR)".into(),
+        "FC" => "中置 (FC)".into(),
+        "C" => "单声道 (C)".into(),
+        "LFE" => "重低音 (LFE)".into(),
+        "BL" => "后左 (BL)".into(),
+        "BR" => "后右 (BR)".into(),
+        "BC" => "后中 (BC)".into(),
+        "SL" => "侧左 (SL)".into(),
+        "SR" => "侧右 (SR)".into(),
+        "FLC" => "前左中 (FLC)".into(),
+        "FRC" => "前右中 (FRC)".into(),
+        _ => format!("声道 {}", tag),
+    }
+}
+
+/// 根据重排后的声道音轨数量，返回对应的 FFmpeg 声道布局与中文名称。
+pub fn layout_for_channel_count(count: usize) -> Option<(&'static str, &'static str)> {
+    match count {
+        1 => Some(("mono", "单声道 (1 ch)")),
+        2 => Some(("stereo", "立体声 (2 ch，第 1 条 = 左声道 L，第 2 条 = 右声道 R)")),
+        3 => Some(("3.0", "3.0 (3 ch)")),
+        4 => Some(("quad", "4.0 (4 ch)")),
+        5 => Some(("5.0", "5.0 (5 ch)")),
+        6 => Some(("5.1", "5.1 环绕声 (6 ch)")),
+        7 => Some(("6.1", "6.1 (7 ch)")),
+        8 => Some(("7.1", "7.1 (8 ch)")),
+        _ => None,
+    }
+}
+
+/// 拆分导出单声道音轨时使用的音频格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplitFormat {
     Wav16,
@@ -144,7 +220,6 @@ pub enum SplitFormat {
     Flac,
     Ogg,
     Opus,
-    Copy,
 }
 
 impl SplitFormat {
@@ -156,7 +231,6 @@ impl SplitFormat {
         Self::Flac,
         Self::Ogg,
         Self::Opus,
-        Self::Copy,
     ];
 
     pub fn label(self) -> &'static str {
@@ -168,7 +242,6 @@ impl SplitFormat {
             Self::Flac => "FLAC (无损压缩)",
             Self::Ogg => "OGG / Vorbis (192 kbps)",
             Self::Opus => "Opus (128 kbps)",
-            Self::Copy => "原样复制 (不重编码)",
         }
     }
 
@@ -180,27 +253,6 @@ impl SplitFormat {
             Self::Flac => "flac",
             Self::Ogg => "ogg",
             Self::Opus => "opus",
-            Self::Copy => "bin",
-        }
-    }
-
-    /// 根据源音轨编码推断「原样复制」时的扩展名。
-    pub fn extension_for_track(self, track: &AudioTrack) -> &'static str {
-        if self != Self::Copy {
-            return self.extension();
-        }
-        match track.codec.to_ascii_lowercase().as_str() {
-            "aac" => "m4a",
-            "mp3" => "mp3",
-            "flac" => "flac",
-            "opus" => "opus",
-            "vorbis" => "ogg",
-            "pcm_s16le" | "pcm_s24le" | "pcm_s32le" | "pcm_f32le" | "pcm_u8" | "alac" => "wav",
-            "ac3" => "ac3",
-            "eac3" => "eac3",
-            "dts" => "dts",
-            "truehd" => "thd",
-            _ => "bin",
         }
     }
 
@@ -217,12 +269,11 @@ impl SplitFormat {
                 "-c:a".into(), "libvorbis".into(), "-b:a".into(), "192k".into(),
             ],
             Self::Opus => vec!["-c:a".into(), "libopus".into(), "-b:a".into(), "128k".into()],
-            Self::Copy => vec!["-c:a".into(), "copy".into()],
         }
     }
 }
 
-/// 重排 / 声道编排后的导出目标容器。
+/// 重排 / 合并后的导出目标容器。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputKind {
     VideoMp4,
@@ -254,7 +305,6 @@ impl OutputKind {
                 SplitFormat::Flac => "仅音频 FLAC",
                 SplitFormat::Ogg => "仅音频 OGG",
                 SplitFormat::Opus => "仅音频 Opus",
-                SplitFormat::Copy => "仅音频（原样复制）",
             },
         }
     }
@@ -277,10 +327,9 @@ impl OutputKind {
     }
 }
 
-/// 封装时使用的音频编码策略。
+/// 合并声道并封装时使用的音频编码（经过滤镜处理，需重编码，不能 stream copy）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioCodecMode {
-    Copy,
     Aac,
     Mp3,
     Flac,
@@ -291,7 +340,6 @@ pub enum AudioCodecMode {
 
 impl AudioCodecMode {
     pub const ALL: &'static [Self] = &[
-        Self::Copy,
         Self::Aac,
         Self::Mp3,
         Self::Flac,
@@ -302,7 +350,6 @@ impl AudioCodecMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Copy => "原样复制 (copy)",
             Self::Aac => "AAC 192 kbps",
             Self::Mp3 => "MP3 192 kbps",
             Self::Flac => "FLAC 无损",
@@ -312,25 +359,9 @@ impl AudioCodecMode {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn codec_name(self) -> &'static str {
-        match self {
-            Self::Copy => "copy",
-            Self::Aac => "aac",
-            Self::Mp3 => "libmp3lame",
-            Self::Flac => "flac",
-            Self::PcmS16Le => "pcm_s16le",
-            Self::Vorbis => "libvorbis",
-            Self::Opus => "libopus",
-        }
-    }
-
     pub fn args(self) -> Vec<String> {
         match self {
-            Self::Copy => vec!["-c:a".into(), "copy".into()],
-            Self::Aac => vec![
-                "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(),
-            ],
+            Self::Aac => vec!["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()],
             Self::Mp3 => vec![
                 "-c:a".into(), "libmp3lame".into(), "-b:a".into(), "192k".into(),
             ],
@@ -343,7 +374,6 @@ impl AudioCodecMode {
         }
     }
 
-    /// 仅音频导出格式对应的编码。
     pub fn from_split_format(format: SplitFormat) -> Self {
         match format {
             SplitFormat::Wav16 | SplitFormat::Wav24 => Self::PcmS16Le,
@@ -352,116 +382,6 @@ impl AudioCodecMode {
             SplitFormat::Flac => Self::Flac,
             SplitFormat::Ogg => Self::Vorbis,
             SplitFormat::Opus => Self::Opus,
-            SplitFormat::Copy => Self::Aac,
         }
-    }
-}
-
-/// 声道编排的目标布局。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TargetLayout {
-    Mono,
-    Stereo,
-    Surround51,
-}
-
-impl TargetLayout {
-    pub const ALL: &'static [Self] = &[Self::Stereo, Self::Mono, Self::Surround51];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Mono => "单声道 (1 ch)",
-            Self::Stereo => "立体声 (2 ch)",
-            Self::Surround51 => "5.1 环绕声 (6 ch)",
-        }
-    }
-
-    pub fn ffmpeg_layout(self) -> &'static str {
-        match self {
-            Self::Mono => "mono",
-            Self::Stereo => "stereo",
-            Self::Surround51 => "5.1",
-        }
-    }
-
-    pub fn channel_names(self) -> &'static [&'static str] {
-        match self {
-            Self::Mono => &["C"],
-            Self::Stereo => &["L (左声道)", "R (右声道)"],
-            Self::Surround51 => &["FL (前左)", "FR (前右)", "FC (中置)", "LFE (重低音)", "BL (后左)", "BR (后右)"],
-        }
-    }
-
-    pub fn channel_count(self) -> usize {
-        self.channel_names().len()
-    }
-}
-
-/// 声道映射模式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RemapMode {
-    /// 为每个输出通道指定来源音轨与来源通道。
-    ChannelMap,
-    /// 将选中的多条音轨混合为一路。
-    MixAll,
-}
-
-/// 单个输出通道的来源。
-#[derive(Debug, Clone)]
-pub struct ChannelSlot {
-    pub name: &'static str,
-    /// 源音轨的绝对流索引。
-    pub track_index: usize,
-    /// 该音轨内的 0-based 通道索引。
-    pub channel_index: u32,
-}
-
-/// 声道编排配置。
-#[derive(Debug, Clone)]
-pub struct RemapConfig {
-    pub mode: RemapMode,
-    pub layout: TargetLayout,
-    pub slots: Vec<ChannelSlot>,
-    /// MixAll 模式下参与混音的音轨索引。
-    pub mix_tracks: Vec<usize>,
-}
-
-impl RemapConfig {
-    pub fn new(layout: TargetLayout, tracks: &[AudioTrack]) -> Self {
-        let slots = layout
-            .channel_names()
-            .iter()
-            .enumerate()
-            .map(|(i, &name)| {
-                let track = tracks.first();
-                // 立体声布局且只有一条音轨时，默认左/右取自该轨的第 0/1 通道。
-                let channel_index = if layout == TargetLayout::Stereo && i == 1 {
-                    track.map(|t| if t.channels > 1 { 1 } else { 0 }).unwrap_or(0)
-                } else {
-                    0
-                };
-                ChannelSlot {
-                    name,
-                    track_index: track.map(|t| t.index).unwrap_or(0),
-                    channel_index,
-                }
-            })
-            .collect();
-        Self {
-            mode: RemapMode::ChannelMap,
-            layout,
-            slots,
-            mix_tracks: tracks.iter().map(|t| t.index).collect(),
-        }
-    }
-
-    /// 重建槽位以匹配新的目标布局。
-    pub fn set_layout(&mut self, layout: TargetLayout, tracks: &[AudioTrack]) {
-        if self.layout == layout {
-            return;
-        }
-        self.layout = layout;
-        let fallback = Self::new(layout, tracks);
-        self.slots = fallback.slots;
     }
 }
